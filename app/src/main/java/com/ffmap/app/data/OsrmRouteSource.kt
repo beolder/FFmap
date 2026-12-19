@@ -109,13 +109,25 @@ class OsrmRouteSource {
                 val modifier = maneuver.optString("modifier").takeIf { it.isNotBlank() }
                 val name = step.optString("name")
                 val ref = step.optString("ref")
-                // Drop the synthetic arrive/depart pairs OSRM inserts at
-                // intermediate waypoints, but keep the real first departure
-                // and the final arrival.
-                if (kind == "depart" && index != 0) continue
-                if (kind == "arrive" && index != totalSteps - 1) continue
                 val distance = step.optDouble("distance", 0.0).roundToInt()
                 val duration = ceil(step.optDouble("duration", 0.0)).toInt()
+                // OSRM inserts arrive/depart pairs at intermediate waypoints.
+                // The arrival is synthetic, but a positive depart distance is
+                // real road distance on the previous step; keep it there so
+                // step distances still add up to the route distance.
+                if (kind == "depart" && index != 0) {
+                    if (distance > 0 && result.isNotEmpty()) {
+                        val last = result.removeAt(result.lastIndex)
+                        result.add(
+                            last.copy(
+                                distanceMeters = last.distanceMeters + distance,
+                                durationSec = last.durationSec + duration,
+                            )
+                        )
+                    }
+                    continue
+                }
+                if (kind == "arrive" && index != totalSteps - 1) continue
                 if (kind != "arrive" && distance < 1) continue
                 val instruction = instructionFor(kind, modifier, name)
                 val action = when (kind) {
@@ -129,6 +141,7 @@ class OsrmRouteSource {
                     else -> kind
                 }
                 val polyline = parseCoordinates(step.optJSONObject("geometry")?.optJSONArray("coordinates") ?: JSONArray())
+                val (laneCount, limitedLaneGuidance) = laneGuidance(step)
                 result.add(
                     RouteStep(
                         instruction = instruction,
@@ -139,11 +152,35 @@ class OsrmRouteSource {
                         modifier = modifier,
                         expressway = expresswayRegex.containsMatchIn(name) || expresswayRegex.containsMatchIn(ref),
                         polyline = polyline,
+                        maneuverAtStart = true,
+                        laneCount = laneCount,
+                        limitedLaneGuidance = limitedLaneGuidance,
                     )
                 )
             }
         }
         return result
+    }
+
+    /**
+     * OSRM can expose lane guidance on the final intersection of a step. The
+     * public demo server often omits it; when present, it describes the
+     * approach lanes for the manoeuvre at the next step boundary.
+     */
+    private fun laneGuidance(step: JSONObject): Pair<Int?, Boolean> {
+        val intersections = step.optJSONArray("intersections") ?: return null to false
+        for (i in intersections.length() - 1 downTo 0) {
+            val intersection = intersections.optJSONObject(i) ?: continue
+            val lanes = intersection.optJSONArray("lanes") ?: continue
+            if (lanes.length() == 0) continue
+            var validCount = 0
+            for (j in 0 until lanes.length()) {
+                if (lanes.optJSONObject(j)?.optBoolean("valid", false) == true) validCount++
+            }
+            val limited = lanes.length() > 1 && validCount in 1 until lanes.length()
+            return lanes.length() to limited
+        }
+        return null to false
     }
 
     private fun instructionFor(kind: String, modifier: String?, name: String): String {

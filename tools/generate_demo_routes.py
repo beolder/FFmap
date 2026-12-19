@@ -114,7 +114,44 @@ def feature_expressway(step):
     return bool(EXPRESSWAY_RE.search(name) or EXPRESSWAY_RE.search(ref))
 
 
-def convert_route(route, route_id, title, duration_s, traffic_lights, ranges):
+def build_curated_hazards(route_id, steps, specs):
+    """Create fixed demo hazard annotations anchored to real OSRM steps.
+
+    OSRM/manoeuvre-at-start routes perform a turn/merge at the beginning of
+    the matched step, so the hazard distance is the cumulative distance
+    before that step.
+    """
+    distances_before = []
+    total = 0
+    for step in steps:
+        distances_before.append(total)
+        total += step["distance_m"]
+    hazards = []
+    used = set()
+    for spec in specs:
+        for index, step in enumerate(steps):
+            if index in used or spec["match"] not in step["instruction"]:
+                continue
+            hazard = {
+                "id": f"{route_id}_{spec['type']}_{index}",
+                "type": spec["type"],
+                "distance_m": distances_before[index],
+                "title": spec.get("title") or step["instruction"],
+                "instruction": step["instruction"],
+                "road": step["road"],
+                "crowded": bool(spec.get("crowded", False)),
+            }
+            if spec.get("lane_count") is not None:
+                hazard["lane_count"] = int(spec["lane_count"])
+            if spec.get("lane_hint"):
+                hazard["lane_hint"] = spec["lane_hint"]
+            hazards.append(hazard)
+            used.add(index)
+            break
+    return hazards
+
+
+def convert_route(route, route_id, title, duration_s, traffic_lights, ranges, hazard_specs=()):
     steps = []
     all_steps = []
     for leg in route["legs"]:
@@ -125,8 +162,11 @@ def convert_route(route, route_id, title, duration_s, traffic_lights, ranges):
         kind = (step.get("maneuver") or {}).get("type", "")
         distance = float(step.get("distance") or 0)
         # OSRM breaks a route at every intermediate waypoint and emits an
-        # arrive/depart pair. Keep only the real first departure and final arrival.
+        # arrive/depart pair. The arrival is synthetic; a positive depart
+        # distance is real road distance on the preceding step.
         if kind == "depart" and index != 0:
+            if distance > 0.5 and steps:
+                steps[-1]["distance_m"] += int(round(distance))
             continue
         if kind == "arrive" and index != last_index:
             continue
@@ -140,11 +180,14 @@ def convert_route(route, route_id, title, duration_s, traffic_lights, ranges):
             "instruction": text,
             "road": step.get("name") or "",
             "distance_m": int(round(distance)),
-            "duration_s": int(round(duration_s * distance / max(total_distance, 1.0))),
+            "duration_s": 0,
             "action": action,
             "modifier": modifier,
             "expressway": feature_expressway(step),
         })
+    total_step_distance = sum(step["distance_m"] for step in steps)
+    for step in steps:
+        step["duration_s"] = int(round(duration_s * step["distance_m"] / max(total_step_distance, 1)))
     coords = route["geometry"]["coordinates"]
     return {
         "id": route_id,
@@ -159,6 +202,7 @@ def convert_route(route, route_id, title, duration_s, traffic_lights, ranges):
         "traffic_ranges": [{"from": a, "to": b, "status": s} for a, b, s in ranges],
         "path": [[round(lat, 6), round(lng, 6)] for lng, lat in coords],
         "steps": steps,
+        "hazards": build_curated_hazards(route_id, steps, hazard_specs),
         "source_note": "演示数据：道路几何来自 OpenStreetMap / OSRM，时间为固定快照。",
     }
 
@@ -188,6 +232,22 @@ def main():
                 (0.62, 0.68, "severe"),
                 (0.68, 1.00, "smooth"),
             ],
+            hazard_specs=[
+                {
+                    "match": "汇入",
+                    "type": "right_merge",
+                    "title": "右侧匝道汇入",
+                    "lane_count": 4,
+                    "crowded": True,
+                },
+                {
+                    "match": "左转进入上南路",
+                    "type": "left_turn",
+                    "title": "左转进入上南路",
+                    "lane_count": 3,
+                    "crowded": False,
+                },
+            ],
         ),
         convert_route(
             detour[0],
@@ -201,6 +261,29 @@ def main():
                 (0.40, 0.48, "slow"),
                 (0.48, 0.55, "congested"),
                 (0.55, 1.00, "smooth"),
+            ],
+            hazard_specs=[
+                {
+                    "match": "汇入",
+                    "type": "right_merge",
+                    "title": "右侧匝道汇入",
+                    "lane_count": 4,
+                    "crowded": True,
+                },
+                {
+                    "match": "左转进入斜土路",
+                    "type": "left_turn",
+                    "title": "左转进入斜土路",
+                    "lane_count": 4,
+                    "crowded": True,
+                },
+                {
+                    "match": "右转进入西藏南路",
+                    "type": "right_turn",
+                    "title": "右转进入西藏南路",
+                    "lane_count": 3,
+                    "crowded": False,
+                },
             ],
         ),
         convert_route(
@@ -216,6 +299,15 @@ def main():
                 (0.60, 0.68, "slow"),
                 (0.68, 1.00, "smooth"),
             ],
+            hazard_specs=[
+                {
+                    "match": "右转进入西藏北路",
+                    "type": "right_turn",
+                    "title": "右转进入西藏北路",
+                    "lane_count": 3,
+                    "crowded": True,
+                },
+            ],
         ),
     ]
 
@@ -224,12 +316,13 @@ def main():
         "description": (
             "固定演示快照：高架直达在延安东路立交附近拥堵；提前在威海路下高架，"
             "经成都北路、重庆南路、西藏南路隧道前往世博源。"
+            "演示还包含右侧匝道汇入、左转和右转提前变道预警点（车道数与预警为固定示例）。"
         ),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "geometry_source": "OSRM demo server / OpenStreetMap contributors",
         "data_note": (
             "演示数据：道路几何来自 OpenStreetMap / OSRM；用时与拥堵分布为固定示例值，"
-            "并非实时路况，也不能替代真实导航。"
+            "并非实时路况；车道数与预警点同样为固定示例，不能替代真实导航。"
         ),
         "origin": {"name": "共和新路 · 中山北路", "lat": ORIGIN[1], "lng": ORIGIN[0]},
         "destination": {"name": "世博源 · 周家渡路", "lat": DESTINATION[1], "lng": DESTINATION[0]},
@@ -240,7 +333,8 @@ def main():
     print(f"Wrote {OUT}")
     for route in routes:
         print(f"  {route['id']}: {route['distance_m']} m, {route['duration_s']} s, "
-              f"{len(route['path'])} points, {len(route['steps'])} steps")
+              f"{len(route['path'])} points, {len(route['steps'])} steps, "
+              f"{len(route['hazards'])} hazards")
 
 
 if __name__ == "__main__":

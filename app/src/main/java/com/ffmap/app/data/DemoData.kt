@@ -1,11 +1,15 @@
 package com.ffmap.app.data
 
 import android.content.Context
+import com.ffmap.app.domain.HazardRules
 import com.ffmap.app.domain.RouteAnalyzer
 import com.ffmap.app.geo.DemoTrafficRange
 import com.ffmap.app.geo.RouteGeometry
+import com.ffmap.app.model.HazardSource
+import com.ffmap.app.model.HazardType
 import com.ffmap.app.model.LatLng
 import com.ffmap.app.model.Place
+import com.ffmap.app.model.RouteHazard
 import com.ffmap.app.model.RouteOption
 import com.ffmap.app.model.RouteProvider
 import com.ffmap.app.model.RouteStep
@@ -85,11 +89,48 @@ object DemoData {
                         action = step.optString("action"),
                         modifier = step.optString("modifier").takeIf { it.isNotBlank() },
                         expressway = step.optBoolean("expressway", false),
+                        maneuverAtStart = true,
+                    )
+                }
+            }
+            val routeId = obj.optString("id").ifBlank { "demo_$i" }
+            val pathLength = RouteGeometry.pathLengthMeters(path)
+            val curatedHazards = mutableListOf<RouteHazard>()
+            val hazardsArray = obj.optJSONArray("hazards") ?: null
+            if (hazardsArray != null) {
+                for (h in 0 until hazardsArray.length()) {
+                    val spec = hazardsArray.optJSONObject(h) ?: continue
+                    val type = parseHazardType(spec.optString("type")) ?: continue
+                    if (pathLength <= 0.0) continue
+                    val distance = spec.optDouble("distance_m", 0.0).coerceIn(0.0, pathLength)
+                    val fraction = (distance / pathLength).coerceIn(0.0, 1.0)
+                    val laneCount = if (spec.has("lane_count") && !spec.isNull("lane_count")) {
+                        spec.optInt("lane_count").takeIf { it > 0 }
+                    } else {
+                        null
+                    }
+                    val crowded = spec.optBoolean("crowded", false)
+                    curatedHazards += RouteHazard(
+                        id = spec.optString("id").ifBlank { "curated_${routeId}_$h" },
+                        type = type,
+                        distanceAlongMeters = distance,
+                        fraction = fraction,
+                        point = RouteGeometry.pointAtFraction(path, fraction),
+                        title = spec.optString("title").ifBlank { HazardRules.title(type) },
+                        instruction = spec.optString("instruction"),
+                        road = spec.optString("road"),
+                        laneHint = spec.optString("lane_hint").ifBlank { HazardRules.laneHint(type) },
+                        leadDistanceMeters = HazardRules.leadDistanceMeters(type, crowded, laneCount, false),
+                        laneCount = laneCount,
+                        crowded = crowded,
+                        limitedLaneGuidance = spec.optBoolean("limited_lane_guidance", false),
+                        needsEarlyWarning = spec.optBoolean("needs_early_warning", true),
+                        source = HazardSource.CURATED,
                     )
                 }
             }
             routes += RouteOption(
-                id = obj.optString("id").ifBlank { "demo_$i" },
+                id = routeId,
                 provider = RouteProvider.DEMO,
                 routeKey = obj.optString("route_key").ifBlank { obj.optString("id", "demo_$i") },
                 titleOverride = obj.optString("title").takeIf { it.isNotBlank() },
@@ -103,6 +144,7 @@ object DemoData {
                 steps = steps,
                 hasRealTimeTraffic = false,
                 sourceNote = obj.optString("source_note"),
+                curatedHazards = curatedHazards,
             )
         }
         return DemoScenario(
@@ -136,5 +178,12 @@ object DemoData {
         "congested" -> TrafficStatus.CONGESTED
         "severe" -> TrafficStatus.SEVERE
         else -> TrafficStatus.UNKNOWN
+    }
+
+    private fun parseHazardType(raw: String): HazardType? = when (raw.lowercase()) {
+        "right_merge" -> HazardType.RIGHT_MERGE
+        "left_turn" -> HazardType.LEFT_TURN
+        "right_turn" -> HazardType.RIGHT_TURN
+        else -> null
     }
 }

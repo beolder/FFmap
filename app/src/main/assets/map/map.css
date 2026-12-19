@@ -32,6 +32,7 @@ html, body {
     background: transparent;
     border: 0;
     overflow: visible;
+    cursor: pointer;
 }
 
 .route-label {
@@ -82,6 +83,31 @@ html, body {
 
 .route-label.selected .time {
     color: #FFFFFF;
+}
+
+.route-dot-wrap {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+    cursor: pointer;
+}
+
+.route-dot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    border: 2.5px solid #FFFFFF;
+    background: var(--c, #1668F2);
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.28);
+    transform: translate(-50%, -50%);
 }
 
 /* ---------- Origin / destination ---------- */
@@ -166,6 +192,45 @@ html, body {
 .vehicle-marker svg {
     display: block;
     transform-origin: 50% 50%;
+}
+
+/* ---------- Lane-change / right-side merge warnings ---------- */
+.hazard-icon-wrap {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+}
+
+/* Turn warnings are compact outlined circles; the right-side merge warning is
+   a larger solid orange square so the two categories are unmistakable. The
+   full wording lives in the selected-route legend and navigation alert. */
+.hazard-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    box-sizing: border-box;
+    border-radius: 50%;
+    background: #FFFFFF;
+    border: 2px solid var(--hc, #0891B2);
+    color: var(--hc, #0891B2);
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.28);
+    font-size: 12px;
+    font-weight: 800;
+    line-height: 1;
+    transform: translate(calc(-50% + var(--ox, 0px)), calc(-50% + var(--oy, 0px)));
+}
+
+.hazard-badge.merge {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    border-color: #FFFFFF;
+    background: var(--hc, #EA580C);
+    color: #FFFFFF;
+    font-size: 15px;
+    box-shadow: 0 4px 14px rgba(234, 88, 12, 0.42), 0 2px 6px rgba(15, 23, 42, 0.25);
 }
 
 /* The map is full-bleed; Leaflet's own controls are not used. */

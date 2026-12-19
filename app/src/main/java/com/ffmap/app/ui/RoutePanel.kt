@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ffmap.app.domain.RouteAnalyzer
+import com.ffmap.app.model.HazardType
 import com.ffmap.app.model.RouteOption
 import com.ffmap.app.model.RouteProvider
 import com.ffmap.app.model.SortMode
@@ -120,6 +121,7 @@ fun RoutePanel(
                     onSort = onSort,
                 )
             }
+            HazardLegend(route = selectedRoute)
             if (routes.isEmpty()) {
                 EmptyRouteState(state = state)
             } else {
@@ -164,6 +166,59 @@ fun RoutePanel(
                 onCollapseNavigation = onCollapseNavigation,
             )
         }
+    }
+}
+
+@Composable
+private fun HazardLegend(route: RouteOption?) {
+    val hazards = route?.hazards.orEmpty()
+    if (hazards.isEmpty()) return
+    val mergeCount = hazards.count { it.type == HazardType.RIGHT_MERGE }
+    val leftCount = hazards.count { it.type == HazardType.LEFT_TURN }
+    val rightCount = hazards.count { it.type == HazardType.RIGHT_TURN }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 18.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = "变道预警",
+            color = InkMuted,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (mergeCount > 0) {
+            HazardLegendItem(HazardType.RIGHT_MERGE, "右侧汇入 $mergeCount")
+        }
+        if (leftCount > 0) {
+            HazardLegendItem(HazardType.LEFT_TURN, "左转 $leftCount")
+        }
+        if (rightCount > 0) {
+            HazardLegendItem(HazardType.RIGHT_TURN, "右转 $rightCount")
+        }
+    }
+}
+
+@Composable
+private fun HazardLegendItem(type: HazardType, label: String) {
+    val color = MapPayload.composeHazardColor(type)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(color)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = label,
+            color = color,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 }
 
@@ -612,6 +667,8 @@ private fun DurationFigure(durationSec: Int) {
 @Composable
 private fun RouteTag(tag: String) {
     val (background, foreground) = when {
+        tag.startsWith("右侧汇入") -> Color(0xFFFFF1E6) to Color(0xFFC2410C)
+        tag.startsWith("提前变道") -> Color(0xFFEEF2FF) to Color(0xFF4338CA)
         tag.startsWith("拥堵少") -> TealSoft to Teal
         tag.startsWith("最好走") -> TealSoft to Teal
         tag.startsWith("下高架") -> BrandSoft to BrandDeep

@@ -1,7 +1,10 @@
 package com.ffmap.app.domain
 
 import com.ffmap.app.geo.RouteGeometry
+import com.ffmap.app.model.HazardSource
+import com.ffmap.app.model.HazardType
 import com.ffmap.app.model.LatLng
+import com.ffmap.app.model.RouteHazard
 import com.ffmap.app.model.RouteMetrics
 import com.ffmap.app.model.RouteOption
 import com.ffmap.app.model.RouteProvider
@@ -11,12 +14,16 @@ import com.ffmap.app.model.TrafficSegment
 import com.ffmap.app.model.TrafficStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RouteAnalyzerTest {
     private fun straightPath(count: Int = 10): List<LatLng> =
         (0 until count).map { i -> LatLng(31.0 + i * 0.0002, 121.0) }
+
+    private fun pathOfMeters(meters: Double): List<LatLng> =
+        (0..20).map { i -> LatLng(31.0 + (meters * i / 20.0) / 111_320.0, 121.0) }
 
     private fun trafficStep(distance: Int, expressway: Boolean) = RouteStep(
         instruction = "继续直行",
@@ -283,5 +290,200 @@ class RouteAnalyzerTest {
         assertEquals(2, merged.size)
         assertEquals(listOf(a, b, c), merged[0].points)
         assertEquals(TrafficStatus.CONGESTED, merged[1].status)
+    }
+
+    private fun hazardRoute(
+        steps: List<RouteStep>,
+        meters: Double,
+        segments: List<TrafficSegment> = emptyList(),
+    ): RouteOption = route(
+        id = "hazard",
+        durationSec = 600,
+        distanceMeters = meters.toInt(),
+        steps = steps,
+        segments = segments,
+        knownTraffic = segments.isNotEmpty(),
+    ).copy(
+        path = pathOfMeters(meters),
+        hasRealTimeTraffic = segments.isNotEmpty(),
+    )
+
+    @Test
+    fun rightMergeIsDetectedFromOnRampAndMergeSteps() {
+        val steps = listOf(
+            RouteStep("从A出发", road = "A", distanceMeters = 200, action = "depart", maneuverAtStart = true),
+            RouteStep("驶入匝道", distanceMeters = 100, action = "on ramp", modifier = "straight", maneuverAtStart = true),
+            RouteStep(
+                "汇入南北高架路",
+                road = "南北高架路",
+                distanceMeters = 800,
+                action = "merge",
+                modifier = "slight left",
+                expressway = true,
+                maneuverAtStart = true,
+            ),
+            RouteStep("到达目的地", distanceMeters = 0, action = "arrive", maneuverAtStart = true),
+        )
+        val hazards = RouteAnalyzer.buildHazards(hazardRoute(steps, 1100.0))
+
+        assertEquals(1, hazards.size)
+        val hazard = hazards.first()
+        assertEquals(HazardType.RIGHT_MERGE, hazard.type)
+        assertEquals("右侧匝道汇入", hazard.title)
+        assertEquals("汇入南北高架路", hazard.instruction)
+        assertEquals("南北高架路", hazard.road)
+        assertEquals(300.0, hazard.distanceAlongMeters, 2.0)
+        assertEquals(900, hazard.leadDistanceMeters)
+        assertFalse(hazard.crowded)
+        assertTrue(hazard.needsEarlyWarning)
+        assertEquals(HazardSource.COMPUTED, hazard.source)
+    }
+
+    @Test
+    fun explicitlyLeftSidedRampIsNotMarkedAsRightMerge() {
+        val steps = listOf(
+            RouteStep("从A出发", distanceMeters = 200, action = "depart", maneuverAtStart = true),
+            RouteStep(
+                "靠左驶入匝道",
+                distanceMeters = 100,
+                action = "on ramp",
+                modifier = "left",
+                maneuverAtStart = true,
+            ),
+            RouteStep("汇入南北高架路", distanceMeters = 800, action = "merge", maneuverAtStart = true),
+            RouteStep("到达目的地", distanceMeters = 0, action = "arrive", maneuverAtStart = true),
+        )
+        assertTrue(RouteAnalyzer.buildHazards(hazardRoute(steps, 1100.0)).isEmpty())
+    }
+
+    @Test
+    fun turnHazardsRequireLaneChangeDifficultyEvidence() {
+        val plainSteps = listOf(
+            RouteStep("从A出发", road = "A", distanceMeters = 100, action = "depart", maneuverAtStart = true),
+            RouteStep(
+                "左转进入B",
+                road = "B",
+                distanceMeters = 200,
+                action = "turn",
+                modifier = "left",
+                maneuverAtStart = true,
+            ),
+            RouteStep("到达目的地", distanceMeters = 0, action = "arrive", maneuverAtStart = true),
+        )
+        val plainRoute = hazardRoute(plainSteps, 300.0)
+        assertTrue(RouteAnalyzer.buildHazards(plainRoute).isEmpty())
+
+        val multiLaneSteps = plainSteps.mapIndexed { index, step ->
+            if (index == 0) step.copy(laneCount = 3) else step
+        }
+        val multiLaneHazards = RouteAnalyzer.buildHazards(hazardRoute(multiLaneSteps, 300.0))
+        assertEquals(1, multiLaneHazards.size)
+        assertEquals(HazardType.LEFT_TURN, multiLaneHazards.first().type)
+        assertEquals(3, multiLaneHazards.first().laneCount)
+        assertEquals(850, multiLaneHazards.first().leadDistanceMeters)
+        assertFalse(multiLaneHazards.first().crowded)
+
+        val jammed = hazardRoute(
+            plainSteps,
+            300.0,
+            segments = listOf(TrafficSegment(pathOfMeters(300.0), TrafficStatus.CONGESTED)),
+        )
+        val jammedHazards = RouteAnalyzer.buildHazards(jammed)
+        assertEquals(1, jammedHazards.size)
+        assertEquals(HazardType.LEFT_TURN, jammedHazards.first().type)
+        assertTrue(jammedHazards.first().crowded)
+        assertEquals(850, jammedHazards.first().leadDistanceMeters)
+    }
+
+    @Test
+    fun amapTurnHazardIsPlacedAtTheEndOfItsStep() {
+        val steps = listOf(
+            RouteStep("沿A行驶", road = "A", distanceMeters = 100, action = "直行"),
+            RouteStep("左转进入B", road = "B", distanceMeters = 200, action = "左转"),
+            RouteStep("沿B行驶", road = "B", distanceMeters = 50, action = "直行"),
+            RouteStep("到达目的地", distanceMeters = 1, action = "arrive"),
+        )
+        val jammed = hazardRoute(
+            steps,
+            351.0,
+            segments = listOf(TrafficSegment(pathOfMeters(351.0), TrafficStatus.CONGESTED)),
+        )
+        val hazards = RouteAnalyzer.buildHazards(jammed)
+        assertEquals(1, hazards.size)
+        assertEquals(HazardType.LEFT_TURN, hazards.first().type)
+        assertEquals(300.0, hazards.first().distanceAlongMeters, 2.0)
+        assertTrue(hazards.first().crowded)
+    }
+
+    @Test
+    fun amapMergeHazardUsesTheEndOfTheMergeStep() {
+        val steps = listOf(
+            RouteStep("沿A行驶", road = "A", distanceMeters = 100, action = "直行"),
+            RouteStep("驶入匝道", distanceMeters = 100, action = "直行"),
+            RouteStep("汇入主路", road = "主路", distanceMeters = 300, action = "直行"),
+            RouteStep("沿主路行驶", road = "主路", distanceMeters = 120, action = "直行"),
+            RouteStep("到达目的地", distanceMeters = 1, action = "arrive"),
+        )
+        val jammed = hazardRoute(
+            steps,
+            621.0,
+            segments = listOf(TrafficSegment(pathOfMeters(621.0), TrafficStatus.CONGESTED)),
+        )
+        val hazards = RouteAnalyzer.buildHazards(jammed)
+        assertEquals(1, hazards.size)
+        assertEquals(HazardType.RIGHT_MERGE, hazards.first().type)
+        assertEquals(500.0, hazards.first().distanceAlongMeters, 2.0)
+        assertEquals("主路", hazards.first().road)
+    }
+
+    @Test
+    fun startManoeuvreGuidanceAnnouncesTheNextStep() {
+        val steps = listOf(
+            RouteStep("从A出发", road = "A", distanceMeters = 100, action = "depart", maneuverAtStart = true),
+            RouteStep(
+                "右转进入B",
+                road = "B",
+                distanceMeters = 200,
+                action = "turn",
+                modifier = "right",
+                maneuverAtStart = true,
+            ),
+            RouteStep("到达目的地", distanceMeters = 0, action = "arrive", maneuverAtStart = true),
+        )
+        val route = hazardRoute(steps, 300.0)
+
+        val approachingTurn = RouteAnalyzer.nextInstruction(route, progress = 0.1, arrived = false)
+        assertEquals("右转进入B", approachingTurn.instruction)
+        assertEquals("right", approachingTurn.modifier)
+        assertTrue(approachingTurn.distanceToStepMeters in 68..73)
+
+        val approachingArrival = RouteAnalyzer.nextInstruction(route, progress = 0.5, arrived = false)
+        assertEquals("到达目的地", approachingArrival.instruction)
+        assertTrue(approachingArrival.distanceToStepMeters in 147..153)
+    }
+
+    @Test
+    fun hazardAlertOnlyAppearsInsideItsLeadDistance() {
+        val path = pathOfMeters(1000.0)
+        val hazard = RouteHazard(
+            id = "turn",
+            type = HazardType.LEFT_TURN,
+            distanceAlongMeters = 500.0,
+            fraction = 0.5,
+            point = RouteGeometry.pointAtFraction(path, 0.5),
+            title = "左转进入B",
+            laneHint = "提前靠左变道",
+            leadDistanceMeters = 900,
+            crowded = true,
+            needsEarlyWarning = true,
+            source = HazardSource.COMPUTED,
+        )
+        val route = hazardRoute(emptyList(), 1000.0).copy(hazards = listOf(hazard))
+
+        val alert = RouteAnalyzer.nextHazardAlert(route, progress = 0.0, arrived = false)
+        assertTrue(alert != null)
+        assertEquals(500, alert!!.remainingMeters)
+        assertNull(RouteAnalyzer.nextHazardAlert(route, progress = 0.6, arrived = false))
+        assertNull(RouteAnalyzer.nextHazardAlert(route, progress = 0.0, arrived = true))
     }
 }

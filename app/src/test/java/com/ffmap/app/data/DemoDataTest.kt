@@ -1,5 +1,7 @@
 package com.ffmap.app.data
 
+import com.ffmap.app.model.HazardSource
+import com.ffmap.app.model.HazardType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -46,6 +48,38 @@ class DemoDataTest {
         assertTrue(byId.getValue("demo_surface").tags.contains("全程地面"))
         assertTrue(byId.getValue("demo_express").tags.contains("以高架为主"))
         assertTrue(byId.getValue("demo_detour").tags.any { it.startsWith("少走高架") })
+    }
+
+    @Test
+    fun demoRoutesExposeLaneChangeAndMergeWarnings() {
+        val byId = scenario().routes.associateBy { it.id }
+        val detour = byId.getValue("demo_detour")
+        assertEquals(
+            listOf(HazardType.RIGHT_MERGE, HazardType.LEFT_TURN, HazardType.RIGHT_TURN),
+            detour.hazards.map { it.type },
+        )
+        assertEquals(
+            listOf("右侧匝道汇入", "左转进入斜土路", "右转进入西藏南路"),
+            detour.hazards.map { it.title },
+        )
+        assertTrue(detour.hazards.all { it.source == HazardSource.CURATED })
+        val merge = detour.hazards.first { it.type == HazardType.RIGHT_MERGE }
+        assertEquals(4, merge.laneCount)
+        assertTrue(merge.crowded)
+        assertEquals(1100, merge.leadDistanceMeters)
+        val left = detour.hazards.first { it.type == HazardType.LEFT_TURN }
+        assertEquals(4, left.laneCount)
+        assertTrue(left.crowded)
+        val right = detour.hazards.first { it.type == HazardType.RIGHT_TURN }
+        assertEquals(3, right.laneCount)
+        assertFalse(right.crowded)
+        assertTrue(detour.tags.contains("右侧汇入 1"))
+        assertTrue(detour.tags.contains("提前变道 2"))
+
+        val surface = byId.getValue("demo_surface")
+        assertEquals(listOf(HazardType.RIGHT_TURN), surface.hazards.map { it.type })
+        assertTrue(surface.hazards.first().crowded)
+        assertEquals(3, surface.hazards.first().laneCount)
     }
 
     @Test

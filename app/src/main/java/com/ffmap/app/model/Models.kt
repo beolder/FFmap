@@ -14,6 +14,17 @@ enum class TrafficStatus {
     SEVERE
 }
 
+enum class HazardType {
+    RIGHT_MERGE,
+    LEFT_TURN,
+    RIGHT_TURN,
+}
+
+enum class HazardSource {
+    COMPUTED,
+    CURATED,
+}
+
 data class LatLng(val lat: Double, val lng: Double)
 
 data class Place(
@@ -42,6 +53,35 @@ data class RouteStep(
     val modifier: String? = null,
     val expressway: Boolean = false,
     val polyline: List<LatLng> = emptyList(),
+    /** OSRM manoeuvres happen at the start of a step; AMap at the end. */
+    val maneuverAtStart: Boolean = false,
+    /** Lanes available on the approach to the next manoeuvre, when known. */
+    val laneCount: Int? = null,
+    /** True when only some approach lanes serve the upcoming manoeuvre. */
+    val limitedLaneGuidance: Boolean = false,
+)
+
+data class RouteHazard(
+    val id: String,
+    val type: HazardType,
+    val distanceAlongMeters: Double,
+    val fraction: Double,
+    val point: LatLng,
+    val title: String,
+    val instruction: String = "",
+    val road: String = "",
+    val laneHint: String,
+    val leadDistanceMeters: Int,
+    val laneCount: Int? = null,
+    val crowded: Boolean = false,
+    val limitedLaneGuidance: Boolean = false,
+    val needsEarlyWarning: Boolean = true,
+    val source: HazardSource = HazardSource.COMPUTED,
+)
+
+data class HazardAlert(
+    val hazard: RouteHazard,
+    val remainingMeters: Int,
 )
 
 data class RouteMetrics(
@@ -76,6 +116,8 @@ data class RouteOption(
     val hasRealTimeTraffic: Boolean = false,
     val metrics: RouteMetrics = RouteMetrics(),
     val sourceNote: String = "",
+    val curatedHazards: List<RouteHazard> = emptyList(),
+    val hazards: List<RouteHazard> = emptyList(),
 )
 
 data class NavigationState(

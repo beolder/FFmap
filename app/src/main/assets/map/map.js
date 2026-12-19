@@ -74,8 +74,10 @@
         maxZoom: 19
     }).setView([31.2304, 121.4737], 12);
 
+    var hazardZoneLayer = L.layerGroup().addTo(map);
     var routesLayer = L.layerGroup().addTo(map);
     var labelsLayer = L.layerGroup().addTo(map);
+    var hazardMarkerLayer = L.layerGroup().addTo(map);
     var markersLayer = L.layerGroup().addTo(map);
     var vehicleLayer = L.layerGroup().addTo(map);
 
@@ -90,6 +92,8 @@
     var vehicleLatLng = null;
     var lastPrepared = [];
     var lastPayload = null;
+    var lastLabelRects = [];
+    var lastMarkerRects = [];
     var autoFit = false;
     // Padding hidden by the Compose overlays, in WebView CSS pixels.
     var viewInsets = {
@@ -108,6 +112,18 @@
     function toDisplayLatLng(lat, lng) {
         var p = toDisplay(lat, lng);
         return L.latLng(p[0], p[1]);
+    }
+
+    function escapeHtml(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+            switch (ch) {
+                case '&': return '&amp;';
+                case '<': return '&lt;';
+                case '>': return '&gt;';
+                case '"': return '&quot;';
+                default: return '&#39;';
+            }
+        });
     }
 
     function convertPath(points) {
@@ -297,6 +313,8 @@
      */
     function drawLabels() {
         labelsLayer.clearLayers();
+        lastLabelRects = [];
+        lastMarkerRects = [];
         if (!lastPayload || lastPrepared.length === 0) return;
         var placedRects = [];
         var markerRects = [];
@@ -312,7 +330,6 @@
         if (lastPayload.origin && typeof lastPayload.origin.lat === 'number') {
             withMarkerRect(lastPayload.origin.lat, lastPayload.origin.lng, 17, 17, 0);
         }
-
         var labelOrder = lastPrepared.slice().sort(function (a, b) {
             return (b.data.selected ? 1 : 0) - (a.data.selected ? 1 : 0);
         });
@@ -322,8 +339,11 @@
             var entry = labelOrder[l];
             var data = entry.data;
             var selectedLabel = !!data.selected;
-            var halfWidth = selectedLabel ? 45 : 40;
-            var halfHeight = 15;
+            // The selected route gets the full "number + time" pill; other
+            // routes use a compact numbered dot so the small map viewport is
+            // not crowded by three wide pills.
+            var halfWidth = selectedLabel ? 45 : 16;
+            var halfHeight = selectedLabel ? 15 : 16;
             var bestPoint = null;
             var bestRect = null;
             var bestCost = Infinity;
@@ -342,7 +362,7 @@
                 }
                 if (px.y < viewInsets.top + halfHeight + 4 ||
                     px.y > size.y - viewInsets.bottom - halfHeight - 4) {
-                    cost += 5000;
+                    cost += 100000;
                 }
                 if (cost < bestCost) {
                     bestCost = cost;
@@ -352,24 +372,39 @@
             }
             if (!bestPoint) continue;
             placedRects.push(bestRect);
-            var labelHtml =
-                '<div class="route-label' + (selectedLabel ? ' selected' : '') + '" style="--c:' + (data.color || '#1668F2') + '">' +
-                '<span class="badge">' + (data.number || 1) + '</span>' +
-                '<span class="time">' + (data.durationLabel || '') + '</span>' +
-                '</div>';
+            var color = data.color || '#1668F2';
+            var labelHtml;
+            var iconClass;
+            if (selectedLabel) {
+                labelHtml =
+                    '<div class="route-label selected" style="--c:' + color + '">' +
+                    '<span class="badge">' + (data.number || 1) + '</span>' +
+                    '<span class="time">' + (data.durationLabel || '') + '</span>' +
+                    '</div>';
+                iconClass = 'route-label-wrap';
+            } else {
+                labelHtml =
+                    '<div class="route-dot" style="--c:' + color + '">' +
+                    (data.number || 1) +
+                    '</div>';
+                iconClass = 'route-dot-wrap';
+            }
             var icon = L.divIcon({
-                className: 'route-label-wrap',
+                className: iconClass,
                 html: labelHtml,
                 iconSize: [0, 0],
                 iconAnchor: [0, 0]
             });
-            L.marker(bestPoint, {
+            var routeMarker = L.marker(bestPoint, {
                 icon: icon,
-                interactive: false,
+                interactive: true,
                 keyboard: false,
                 zIndexOffset: selectedLabel ? 700 : 300
             }).addTo(labelsLayer);
+            bindRouteClick(routeMarker, data.id);
         }
+        lastLabelRects = placedRects;
+        lastMarkerRects = markerRects;
     }
 
     function drawMarkers(payload) {
@@ -407,6 +442,149 @@
         }
     }
 
+    /**
+     * Lane-change warnings for the selected route. Right-side merge junctions
+     * use a solid orange marker and orange approach halo; turns use outlined
+     * indigo/cyan markers so the two categories are distinct at a glance.
+     */
+    function drawHazardZones(payload) {
+        hazardZoneLayer.clearLayers();
+        var hazards = Array.isArray(payload.hazards) ? payload.hazards : [];
+        for (var i = 0; i < hazards.length; i++) {
+            var hazard = hazards[i];
+            if (typeof hazard.lat !== 'number' || typeof hazard.lng !== 'number') continue;
+            var color = hazard.color || '#EA580C';
+            var latLng = toDisplayLatLng(hazard.lat, hazard.lng);
+            var zone = convertPath(hazard.zone);
+            if (zone.length >= 2) {
+                L.polyline(zone, {
+                    color: color,
+                    weight: 16,
+                    opacity: 0.26,
+                    lineCap: 'round',
+                    lineJoin: 'round',
+                    interactive: false
+                }).addTo(hazardZoneLayer);
+                L.polyline(zone, {
+                    color: color,
+                    weight: 6.5,
+                    opacity: 0.82,
+                    dashArray: '2 9',
+                    lineCap: 'round',
+                    interactive: false
+                }).addTo(routesLayer);
+            }
+            var radius = Number(hazard.radiusMeters) || 80;
+            L.circle(latLng, {
+                radius: radius,
+                color: color,
+                weight: 2,
+                opacity: 0.72,
+                dashArray: '5 5',
+                fillColor: color,
+                fillOpacity: 0.10,
+                interactive: false
+            }).addTo(hazardZoneLayer);
+
+        }
+    }
+
+    /**
+     * Hazard pills are laid out in screen space after route labels have been
+     * placed. Right-side merges claim the best position first, then turns.
+     * Each pill can shift around its anchor so it does not cover a route label
+     * or another marker.
+     */
+    function drawHazardPills() {
+        hazardMarkerLayer.clearLayers();
+        if (!lastPayload || !Array.isArray(lastPayload.hazards)) return;
+        var hazards = lastPayload.hazards.slice().sort(function (a, b) {
+            return (a.type === 'right_merge' ? 0 : 1) - (b.type === 'right_merge' ? 0 : 1);
+        });
+        var avoid = [];
+        for (var i = 0; i < lastMarkerRects.length; i++) avoid.push(lastMarkerRects[i]);
+        for (var j = 0; j < lastLabelRects.length; j++) avoid.push(lastLabelRects[j]);
+        var offsets = [];
+        var dxs = [0, -48, 48, -72, 72, -96, 96];
+        var dys = [0, -28, 28, -54, 54, -80, 80];
+        for (var ox = 0; ox < dxs.length; ox++) {
+            for (var oy = 0; oy < dys.length; oy++) {
+                offsets.push([dxs[ox], dys[oy]]);
+            }
+        }
+        var placed = [];
+        var size = map.getSize();
+        for (var h = 0; h < hazards.length; h++) {
+            var hazard = hazards[h];
+            if (!hazard ||
+                typeof hazard.lat !== 'number' ||
+                typeof hazard.lng !== 'number') continue;
+            var color = hazard.color || '#EA580C';
+            var latLng = toDisplayLatLng(hazard.lat, hazard.lng);
+            var base = map.latLngToContainerPoint(latLng);
+            var isMerge = hazard.type === 'right_merge';
+            var halfWidth = isMerge ? 20 : 16;
+            var halfHeight = isMerge ? 20 : 16;
+            var bestOffset = offsets[0];
+            var bestRect = null;
+            var bestCost = Infinity;
+            for (var o = 0; o < offsets.length; o++) {
+                var dx = offsets[o][0];
+                var dy = offsets[o][1];
+                // Badges are centred on their anchor (plus any offset chosen
+                // to avoid other markers), matching the CSS transform below.
+                var rect = labelRect(base.x + dx, base.y + dy, halfWidth, halfHeight);
+                var cost = Math.abs(dx) + Math.abs(dy) * 0.6;
+                if (rect.top < viewInsets.top + 4 ||
+                    rect.bottom > size.y - viewInsets.bottom - 4) {
+                    // Never sacrifice visibility just to avoid a label.
+                    cost += 100000;
+                }
+                for (var a = 0; a < avoid.length; a++) {
+                    if (rectsOverlap(rect, avoid[a], 4)) cost += 10000;
+                }
+                for (var p = 0; p < placed.length; p++) {
+                    if (rectsOverlap(rect, placed[p], 4)) cost += 10000;
+                }
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestOffset = offsets[o];
+                    bestRect = rect;
+                }
+            }
+            if (!bestRect) continue;
+            placed.push(bestRect);
+            var html = '<div class="hazard-badge hazard-' + escapeHtml(hazard.type || '') +
+                (isMerge ? ' merge' : '') +
+                '" style="--hc:' + escapeHtml(color) +
+                ';--ox:' + bestOffset[0] + 'px;--oy:' + bestOffset[1] + 'px">' +
+                escapeHtml(hazard.glyph || '!') +
+                '</div>';
+            var icon = L.divIcon({
+                className: 'hazard-icon-wrap',
+                html: html,
+                iconSize: [0, 0],
+                iconAnchor: [0, 0]
+            });
+            L.marker(latLng, {
+                icon: icon,
+                interactive: false,
+                keyboard: false,
+                zIndexOffset: 1100
+            }).addTo(hazardMarkerLayer);
+        }
+    }
+
+    function scheduleOverlayLayout() {
+        window.requestAnimationFrame(function () {
+            drawLabels();
+            // Route labels settle first; hazard badges then shift around them
+            // so the time comparison stays readable while every warning
+            // remains visible on screen.
+            window.requestAnimationFrame(drawHazardPills);
+        });
+    }
+
     function fitToContent() {
         userMoved = false;
         if (!contentBounds || !contentBounds.isValid()) return;
@@ -429,7 +607,7 @@
                 map.fitBounds(contentBounds, options);
             }
         }
-        window.requestAnimationFrame(drawLabels);
+        scheduleOverlayLayout();
     }
 
     function setContent(payload, fit) {
@@ -438,6 +616,8 @@
         currentContent = payload;
         routesLayer.clearLayers();
         labelsLayer.clearLayers();
+        hazardZoneLayer.clearLayers();
+        hazardMarkerLayer.clearLayers();
         markersLayer.clearLayers();
         contentBounds = L.latLngBounds([]);
         routeCount = 0;
@@ -452,6 +632,7 @@
         // Bounds must include origin/destination too; drawMarkers extends the
         // shared bounds object, so create it before drawing.
         drawMarkers(payload);
+        drawHazardZones(payload);
 
         if (fit) {
             autoFit = true;
@@ -462,7 +643,7 @@
             });
         } else {
             autoFit = false;
-            window.requestAnimationFrame(drawLabels);
+            scheduleOverlayLayout();
         }
     }
 

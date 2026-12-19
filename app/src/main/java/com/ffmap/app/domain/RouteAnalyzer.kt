@@ -1,9 +1,13 @@
 package com.ffmap.app.domain
 
 import com.ffmap.app.geo.RouteGeometry
+import com.ffmap.app.model.HazardAlert
+import com.ffmap.app.model.HazardSource
+import com.ffmap.app.model.HazardType
 import com.ffmap.app.model.LatLng
 import com.ffmap.app.model.NavigationInstruction
 import com.ffmap.app.model.NavigationState
+import com.ffmap.app.model.RouteHazard
 import com.ffmap.app.model.RouteMetrics
 import com.ffmap.app.model.RouteOption
 import com.ffmap.app.model.RouteStep
@@ -11,6 +15,7 @@ import com.ffmap.app.model.SortMode
 import com.ffmap.app.model.TrafficSegment
 import com.ffmap.app.model.TrafficStatus
 import com.ffmap.app.util.Formatters
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -35,7 +40,10 @@ object RouteAnalyzer {
     fun enrich(routes: List<RouteOption>): List<RouteOption> {
         if (routes.isEmpty()) return routes
         val withMetrics = routes.map { route ->
-            route.copy(metrics = computeMetrics(route))
+            route.copy(
+                metrics = computeMetrics(route),
+                hazards = buildHazards(route),
+            )
         }
         val fastest = withMetrics.minByOrNull { it.durationSec }
             ?: return withMetrics
@@ -56,6 +64,10 @@ object RouteAnalyzer {
             val isEasiest = route.id == easiest?.id
             val isShortest = route.id == shortest?.id
             val isLeastBurdened = leastBurdened?.id == route.id
+            val mergeHazardCount = route.hazards.count { it.type == HazardType.RIGHT_MERGE }
+            val turnHazardCount = route.hazards.count {
+                it.type == HazardType.LEFT_TURN || it.type == HazardType.RIGHT_TURN
+            }
             val title = route.titleOverride?.takeIf { it.isNotBlank() } ?: when {
                 isFastest -> "推荐路线"
                 metrics.exitRejoin -> "下高架绕行"
@@ -75,6 +87,8 @@ object RouteAnalyzer {
                         add("拥堵少 ${(reduction * 100).roundToInt()}%")
                     }
                 }
+                if (mergeHazardCount > 0) add("右侧汇入 $mergeHazardCount")
+                if (turnHazardCount > 0) add("提前变道 $turnHazardCount")
                 if (isEasiest) add("最好走 ${metrics.easeScore}")
                 if (metrics.exitRejoin) add("下高架再上高架")
 
@@ -94,7 +108,7 @@ object RouteAnalyzer {
                     add("拥堵约 ${max(1, (metrics.trafficDelaySec / 60.0).roundToInt())} 分钟")
                 }
                 if (route.tollYuan > 0.5) add("过路费 ¥${Formatters.toll(route.tollYuan)}")
-            }.distinct().take(6)
+            }.distinct().take(7)
 
             route.copy(title = title, tags = tags)
         }
@@ -181,6 +195,366 @@ object RouteAnalyzer {
         )
     }
 
+    private data class TrafficBand(
+        val startMeters: Double,
+        val endMeters: Double,
+        val status: TrafficStatus,
+    )
+
+    private data class StepSpan(
+        val index: Int,
+        val step: RouteStep,
+        val startMeters: Double,
+        val endMeters: Double,
+    )
+
+    /**
+     * Finds lane-change hazards from route steps and optional curated demo
+     * annotations.
+     *
+     * All on-ramp/merge steps are treated as right-side merges by default
+     * (right-hand traffic), unless the instruction explicitly says a left-side
+     * ramp. U-turn and ordinary lane-keeping steps are ignored. Turns are only
+     * marked when there is evidence of lane-change difficulty: a crowded
+     * approach, three or more lanes, or partial lane guidance.
+     */
+    fun buildHazards(route: RouteOption): List<RouteHazard> {
+        val path = route.path
+        if (path.size < 2) return route.curatedHazards
+        val pathLength = RouteGeometry.pathLengthMeters(path)
+        if (pathLength <= 0.0) return route.curatedHazards
+        val spans = stepSpans(route.steps, pathLength)
+        val bands = trafficBands(route)
+        val mergeHazards = mutableListOf<RouteHazard>()
+        val turnHazards = mutableListOf<RouteHazard>()
+        val mergeStepsHandled = mutableSetOf<Int>()
+
+        for (span in spans) {
+            val step = span.step
+            if (step.distanceMeters <= 0) continue
+
+            if (isOnRampStep(step)) {
+                val nextSpan = spans.getOrNull(span.index + 1)
+                val mergeNextSpan = nextSpan?.takeIf { isMergeStep(it.step) }
+                if (mergeNextSpan != null) mergeStepsHandled += mergeNextSpan.index
+                if (isExplicitLeftSideRamp(step)) continue
+                // OSRM performs the merge at the start of the next step;
+                // AMap performs it at the end of its merge step.
+                val hazardDistance = if (mergeNextSpan != null && !step.maneuverAtStart) {
+                    mergeNextSpan.endMeters
+                } else {
+                    span.endMeters
+                }
+                if (hazardDistance <= 3.0 || hazardDistance >= pathLength - 3.0) continue
+                val infoStep = mergeNextSpan?.step ?: step
+                val laneCount = step.laneCount ?: mergeNextSpan?.step?.laneCount
+                val limited = step.limitedLaneGuidance ||
+                    mergeNextSpan?.step?.limitedLaneGuidance == true
+                val crowded = isCrowdedNear(bands, hazardDistance)
+                mergeHazards += createHazard(
+                    id = "merge_${span.index}",
+                    type = HazardType.RIGHT_MERGE,
+                    distanceMeters = hazardDistance,
+                    pathLength = pathLength,
+                    path = path,
+                    title = HazardRules.title(HazardType.RIGHT_MERGE),
+                    instruction = infoStep.instruction,
+                    road = infoStep.road,
+                    laneCount = laneCount,
+                    crowded = crowded,
+                    limited = limited,
+                )
+                continue
+            }
+
+            if (isMergeStep(step)) {
+                if (span.index in mergeStepsHandled) continue
+                val previous = spans.getOrNull(span.index - 1)?.step
+                // An on-ramp step immediately before this merge has already
+                // produced the hazard (or was explicitly left-sided).
+                if (previous != null && isOnRampStep(previous)) continue
+                if (isExplicitLeftSideRamp(step)) continue
+                val hazardDistance = if (step.maneuverAtStart) span.startMeters else span.endMeters
+                if (hazardDistance <= 3.0 || hazardDistance >= pathLength - 3.0) continue
+                val crowded = isCrowdedNear(bands, hazardDistance)
+                mergeHazards += createHazard(
+                    id = "merge_${span.index}",
+                    type = HazardType.RIGHT_MERGE,
+                    distanceMeters = hazardDistance,
+                    pathLength = pathLength,
+                    path = path,
+                    title = HazardRules.title(HazardType.RIGHT_MERGE),
+                    instruction = step.instruction,
+                    road = step.road,
+                    laneCount = step.laneCount,
+                    crowded = crowded,
+                    limited = step.limitedLaneGuidance,
+                )
+                continue
+            }
+
+            val type = turnDirection(step) ?: continue
+            val approach = if (step.maneuverAtStart) {
+                spans.getOrNull(span.index - 1)?.step
+            } else {
+                step
+            }
+            val laneCount = approach?.laneCount
+            val limited = approach?.limitedLaneGuidance == true
+            val hazardDistance = if (step.maneuverAtStart) span.startMeters else span.endMeters
+            if (hazardDistance <= 5.0 || hazardDistance >= pathLength - 5.0) continue
+            val crowded = isCrowdedNear(bands, hazardDistance)
+            if (!HazardRules.needsEarlyWarning(type, crowded, laneCount, limited)) continue
+            turnHazards += createHazard(
+                id = "turn_${span.index}_${type.name.lowercase()}",
+                type = type,
+                distanceMeters = hazardDistance,
+                pathLength = pathLength,
+                path = path,
+                title = HazardRules.title(type),
+                instruction = step.instruction,
+                road = step.road,
+                laneCount = laneCount,
+                crowded = crowded,
+                limited = limited,
+            )
+        }
+
+        val computed = (mergeRightMergeHazards(mergeHazards) + turnHazards)
+            .sortedBy { it.distanceAlongMeters }
+        val curated = route.curatedHazards.map { hazard ->
+            val distance = hazard.distanceAlongMeters.coerceIn(0.0, pathLength)
+            val crowded = hazard.crowded || isCrowdedNear(bands, distance)
+            val needed = hazard.needsEarlyWarning ||
+                HazardRules.needsEarlyWarning(
+                    hazard.type,
+                    crowded,
+                    hazard.laneCount,
+                    hazard.limitedLaneGuidance,
+                )
+            hazard.copy(
+                distanceAlongMeters = distance,
+                fraction = (distance / pathLength).coerceIn(0.0, 1.0),
+                point = RouteGeometry.pointAtFraction(path, distance / pathLength),
+                title = hazard.title.ifBlank { HazardRules.title(hazard.type) },
+                laneHint = hazard.laneHint.ifBlank { HazardRules.laneHint(hazard.type) },
+                crowded = crowded,
+                needsEarlyWarning = needed,
+                leadDistanceMeters = HazardRules.leadDistanceMeters(
+                    hazard.type,
+                    crowded,
+                    hazard.laneCount,
+                    hazard.limitedLaneGuidance,
+                ),
+                source = HazardSource.CURATED,
+            )
+        }
+        val computedFiltered = computed.filter { candidate ->
+            curated.none { marker ->
+                marker.type == candidate.type &&
+                    abs(marker.distanceAlongMeters - candidate.distanceAlongMeters) <= 350.0
+            }
+        }
+        return (computedFiltered + curated).sortedBy { it.distanceAlongMeters }
+    }
+
+    /**
+     * Returns the nearest early-warning hazard that is currently within its
+     * lead distance, or null when no warning should be shown.
+     */
+    fun nextHazardAlert(
+        route: RouteOption,
+        progress: Double,
+        arrived: Boolean,
+    ): HazardAlert? {
+        if (arrived) return null
+        val pathLength = RouteGeometry.pathLengthMeters(route.path)
+        if (pathLength <= 0.0) return null
+        val traveled = pathLength * progress.coerceIn(0.0, 1.0)
+        var best: Pair<RouteHazard, Double>? = null
+        for (hazard in route.hazards) {
+            if (!hazard.needsEarlyWarning) continue
+            val remaining = hazard.distanceAlongMeters - traveled
+            if (remaining <= 1.0 || remaining > hazard.leadDistanceMeters) continue
+            if (best == null || remaining < best.second) {
+                best = hazard to remaining
+            }
+        }
+        val (hazard, remaining) = best ?: return null
+        return HazardAlert(
+            hazard = hazard,
+            remainingMeters = ceil(remaining).toInt().coerceAtLeast(1),
+        )
+    }
+
+    private fun createHazard(
+        id: String,
+        type: HazardType,
+        distanceMeters: Double,
+        pathLength: Double,
+        path: List<LatLng>,
+        title: String,
+        instruction: String,
+        road: String,
+        laneCount: Int?,
+        crowded: Boolean,
+        limited: Boolean,
+    ): RouteHazard {
+        val fraction = (distanceMeters / pathLength).coerceIn(0.0, 1.0)
+        return RouteHazard(
+            id = id,
+            type = type,
+            distanceAlongMeters = distanceMeters,
+            fraction = fraction,
+            point = RouteGeometry.pointAtFraction(path, fraction),
+            title = title.ifBlank { HazardRules.title(type) },
+            instruction = instruction,
+            road = road,
+            laneHint = HazardRules.laneHint(type),
+            leadDistanceMeters = HazardRules.leadDistanceMeters(type, crowded, laneCount, limited),
+            laneCount = laneCount,
+            crowded = crowded,
+            limitedLaneGuidance = limited,
+            needsEarlyWarning = HazardRules.needsEarlyWarning(type, crowded, laneCount, limited),
+            source = HazardSource.COMPUTED,
+        )
+    }
+
+    private fun mergeRightMergeHazards(hazards: List<RouteHazard>): List<RouteHazard> {
+        if (hazards.size < 2) return hazards
+        val sorted = hazards.sortedBy { it.distanceAlongMeters }
+        val merged = mutableListOf<RouteHazard>()
+        for (hazard in sorted) {
+            val last = merged.lastOrNull()
+            if (last != null && hazard.distanceAlongMeters - last.distanceAlongMeters <= 320.0) {
+                val crowded = last.crowded || hazard.crowded
+                val laneCount = listOfNotNull(last.laneCount, hazard.laneCount).maxOrNull()
+                val limited = last.limitedLaneGuidance || hazard.limitedLaneGuidance
+                val mergeInstruction = listOf(last.instruction, hazard.instruction)
+                    .firstOrNull { it.contains("汇入") || it.contains("并入") }
+                    ?: last.instruction.ifBlank { hazard.instruction }
+                val mergeRoad = listOf(last, hazard)
+                    .firstOrNull {
+                        it.instruction.contains("汇入") || it.instruction.contains("并入")
+                    }?.road
+                    ?: last.road.ifBlank { hazard.road }
+                merged[merged.lastIndex] = last.copy(
+                    instruction = mergeInstruction,
+                    road = mergeRoad,
+                    laneCount = laneCount,
+                    crowded = crowded,
+                    limitedLaneGuidance = limited,
+                    leadDistanceMeters = HazardRules.leadDistanceMeters(
+                        HazardType.RIGHT_MERGE,
+                        crowded,
+                        laneCount,
+                        limited,
+                    ),
+                )
+            } else {
+                merged += hazard
+            }
+        }
+        return merged
+    }
+
+    private fun trafficBands(route: RouteOption): List<TrafficBand> {
+        val path = route.path
+        if (path.size < 2) return emptyList()
+        val total = RouteGeometry.pathLengthMeters(path)
+        val bands = mutableListOf<TrafficBand>()
+        for (segment in route.trafficSegments) {
+            if (segment.points.size < 2) continue
+            if (segment.status == TrafficStatus.UNKNOWN || segment.status == TrafficStatus.SMOOTH) continue
+            val first = RouteGeometry.project(segment.points.first(), path).distanceAlongMeters
+            val last = RouteGeometry.project(segment.points.last(), path).distanceAlongMeters
+            val start = min(first, last)
+            val end = max(first, last)
+            if (end - start < 1.0) continue
+            bands += TrafficBand(
+                startMeters = start.coerceIn(0.0, total),
+                endMeters = end.coerceIn(0.0, total),
+                status = segment.status,
+            )
+        }
+        return bands
+    }
+
+    private fun isCrowdedNear(bands: List<TrafficBand>, distanceMeters: Double): Boolean {
+        val windowStart = distanceMeters - 420.0
+        val windowEnd = distanceMeters + 40.0
+        return bands.any { band -> band.endMeters >= windowStart && band.startMeters <= windowEnd }
+    }
+
+    private fun stepSpans(steps: List<RouteStep>, pathLength: Double): List<StepSpan> {
+        val total = steps.sumOf { it.distanceMeters.toDouble() }
+        if (total <= 0.0) return emptyList()
+        var cumulative = 0.0
+        return steps.mapIndexed { index, step ->
+            val start = cumulative
+            cumulative += step.distanceMeters
+            StepSpan(
+                index = index,
+                step = step,
+                startMeters = start / total * pathLength,
+                endMeters = cumulative / total * pathLength,
+            )
+        }
+    }
+
+    private fun turnDirection(step: RouteStep): HazardType? {
+        val action = step.action.lowercase().trim()
+        val modifier = step.modifier?.lowercase().orEmpty()
+        if (action.contains("掉头") || action.contains("uturn") || modifier == "uturn") return null
+        if (action.contains("arrive") || action.contains("depart") ||
+            action.contains("到达") || action.contains("出发")
+        ) {
+            return null
+        }
+        if (action == "turn" || action == "end of road") {
+            return when {
+                modifier.contains("left") -> HazardType.LEFT_TURN
+                modifier.contains("right") -> HazardType.RIGHT_TURN
+                else -> null
+            }
+        }
+        // AMap/Chinese action strings, e.g. "左转", "右前方转弯".
+        if (!action.contains("转") || action.contains("直行")) return null
+        return when {
+            action.contains("左") -> HazardType.LEFT_TURN
+            action.contains("右") -> HazardType.RIGHT_TURN
+            else -> null
+        }
+    }
+
+    private fun isOnRampStep(step: RouteStep): Boolean {
+        val action = step.action.lowercase()
+        val text = step.instruction
+        if (action.contains("off ramp") || offRampRegex.containsMatchIn(text)) return false
+        return action.contains("on ramp") || onRampRegex.containsMatchIn(text)
+    }
+
+    private fun isMergeStep(step: RouteStep): Boolean {
+        val action = step.action.lowercase()
+        if (action.contains("off ramp") || offRampRegex.containsMatchIn(step.instruction)) return false
+        return action == "merge" || action.contains("merge") ||
+            mergeRegex.containsMatchIn(step.instruction) ||
+            mergeRegex.containsMatchIn(step.action)
+    }
+
+    private fun isExplicitLeftSideRamp(step: RouteStep): Boolean {
+        val text = "${step.instruction} ${step.action}"
+        val mentionsSide = text.contains("靠左") || text.contains("左侧")
+        val mentionsRamp = text.contains("匝道") ||
+            text.contains("汇入") ||
+            text.contains("并入")
+        return mentionsSide && mentionsRamp
+    }
+
+    private val onRampRegex = Regex("驶入匝道|进入匝道|上匝道|匝道入口|驶入高速|进入高速|驶入高架|进入高架|进入快速路|驶入快速路")
+    private val mergeRegex = Regex("汇入|并入")
+    private val offRampRegex = Regex("驶出匝道|下匝道|驶离匝道|驶出高速|驶离高速|驶出高架|驶离高架")
+
     fun sortForDisplay(routes: List<RouteOption>, mode: SortMode): List<RouteOption> {
         if (routes.size < 2) return routes
         val hasTraffic = routes.any { it.metrics.hasTrafficData }
@@ -261,38 +635,60 @@ object RouteAnalyzer {
         if (arrived) {
             return NavigationInstruction("已到达目的地", "", 0, "arrive", null)
         }
-        val steps = route.steps.filter { it.instruction.isNotBlank() || it.distanceMeters > 0 }
-        if (steps.isEmpty()) {
+        val steps = route.steps
+        val pathLength = RouteGeometry.pathLengthMeters(route.path)
+        if (steps.isEmpty() || pathLength <= 0.0) {
             return NavigationInstruction("沿当前路线前往目的地", "", 0, "straight", null)
         }
-        val traveled = RouteGeometry.pathLengthMeters(route.path) * progress.coerceIn(0.0, 1.0)
-        var cumulative = 0.0
-        for (step in steps) {
-            cumulative += step.distanceMeters
-            if (traveled < cumulative - 0.5) {
-                val instruction = if (step.action.equals("depart", ignoreCase = true)) {
-                    // "出发" is not an upcoming manoeuvre; describe the road
-                    // that is being travelled until the next turn.
-                    if (step.road.isNotBlank()) "沿${step.road}行驶" else "沿当前道路行驶"
-                } else {
-                    step.instruction.ifBlank { "继续直行" }
-                }
+        val traveled = pathLength * progress.coerceIn(0.0, 1.0)
+        val spans = stepSpans(steps, pathLength)
+        if (spans.isEmpty()) {
+            return NavigationInstruction("沿当前路线前往目的地", "", 0, "straight", null)
+        }
+        val current = spans.firstOrNull { traveled < it.endMeters - 0.5 }
+            ?: return NavigationInstruction(
+                instruction = "即将到达目的地",
+                road = "",
+                distanceToStepMeters = (pathLength - traveled).toInt().coerceAtLeast(1),
+                action = "arrive",
+                modifier = null,
+            )
+        val step = current.step
+
+        // OSRM (and the bundled demo) put the manoeuvre at the start of a
+        // step. While travelling on a step, the next thing to announce is the
+        // manoeuvre at the start of the following step. AMap puts the
+        // manoeuvre at the end of the step, so its current step instruction is
+        // already the next action to announce.
+        if (step.maneuverAtStart) {
+            val nextStep = spans.getOrNull(current.index + 1)?.step
+            if (nextStep != null) {
                 return NavigationInstruction(
-                    instruction = instruction,
-                    road = step.road,
-                    distanceToStepMeters = ceil(cumulative - traveled).toInt().coerceAtLeast(1),
-                    action = step.action,
-                    modifier = step.modifier,
+                    instruction = displayInstruction(nextStep),
+                    road = nextStep.road,
+                    distanceToStepMeters = ceil(current.endMeters - traveled).toInt().coerceAtLeast(1),
+                    action = nextStep.action,
+                    modifier = nextStep.modifier,
                 )
             }
         }
+
         return NavigationInstruction(
-            instruction = "即将到达目的地",
-            road = "",
-            distanceToStepMeters = (RouteGeometry.pathLengthMeters(route.path) - traveled).toInt().coerceAtLeast(1),
-            action = "arrive",
-            modifier = null,
+            instruction = displayInstruction(step),
+            road = step.road,
+            distanceToStepMeters = ceil(current.endMeters - traveled).toInt().coerceAtLeast(1),
+            action = step.action,
+            modifier = step.modifier,
         )
+    }
+
+    private fun displayInstruction(step: RouteStep): String {
+        if (step.action.equals("depart", ignoreCase = true)) {
+            // "出发" is not an upcoming manoeuvre; describe the road that is
+            // being travelled until the next turn.
+            return if (step.road.isNotBlank()) "沿${step.road}行驶" else "沿当前道路行驶"
+        }
+        return step.instruction.ifBlank { "继续直行" }
     }
 
     fun isExpressway(step: RouteStep): Boolean {

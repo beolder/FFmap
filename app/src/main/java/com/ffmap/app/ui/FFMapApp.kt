@@ -73,8 +73,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ffmap.app.domain.HazardRules
 import com.ffmap.app.domain.RouteAnalyzer
 import com.ffmap.app.location.LocationPermissionHelper
+import com.ffmap.app.model.HazardAlert
 import com.ffmap.app.model.LatLng
 import com.ffmap.app.model.MapStyle
 import com.ffmap.app.model.NavigationState
@@ -696,72 +698,155 @@ private fun NavigationBanner(
     val rotation = remember(instruction?.action, instruction?.modifier) {
         instruction?.let { turnRotation(it.action, it.modifier) } ?: 0f
     }
+    val hazardAlert = remember(route, navigation.progress, navigation.arrived) {
+        route?.let { RouteAnalyzer.nextHazardAlert(it, navigation.progress, navigation.arrived) }
+    }
     Surface(
         modifier = modifier.blockMapTouches(),
         shape = RoundedCornerShape(22.dp),
         color = White,
         shadowElevation = 12.dp,
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(BrandBlue),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowUpward,
+                        contentDescription = null,
+                        tint = White,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .rotate(rotation),
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (navigation.arrived) {
+                            "已到达目的地"
+                        } else {
+                            instruction?.instruction?.ifBlank { "继续前行" } ?: "正在更新路线…"
+                        },
+                        color = Ink,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 21.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = when {
+                            navigation.arrived -> "可以点击下方“完成”结束导航"
+                            instruction != null && instruction.distanceToStepMeters > 0 ->
+                                "${Formatters.stepDistance(instruction.distanceToStepMeters)}后" +
+                                    if (instruction.road.isNotBlank() &&
+                                        !instruction.instruction.contains(instruction.road)
+                                    ) {
+                                        " · ${instruction.road}"
+                                    } else {
+                                        ""
+                                    }
+                            navigation.isSimulation -> "演示模拟行驶中"
+                            else -> "沿当前路线继续行驶"
+                        },
+                        color = InkMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (navigation.isSimulation) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    DemoTag("模拟")
+                }
+            }
+            hazardAlert?.let { HazardAlertStrip(alert = it) }
+        }
+    }
+}
+
+@Composable
+private fun HazardAlertStrip(alert: HazardAlert) {
+    val hazard = alert.hazard
+    val color = MapPayload.composeHazardColor(hazard.type)
+    val ink = MapPayload.composeHazardInkColor(hazard.type)
+    val glyph = HazardRules.glyph(hazard.type)
+    val badges = buildList {
+        hazard.laneCount?.takeIf { it >= HazardRules.MULTI_LANE_THRESHOLD }?.let { add("${it} 车道") }
+        if (hazard.crowded) add("车多")
+        if (hazard.limitedLaneGuidance) add("部分车道")
+    }.take(2)
+    val distanceText = if (alert.remainingMeters <= 30) {
+        "即将"
+    } else {
+        "约 ${Formatters.stepDistance(alert.remainingMeters)}后"
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp))
+            .background(color.copy(alpha = 0.12f))
+            .padding(start = 12.dp, end = 12.dp, top = 9.dp, bottom = 10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
                 modifier = Modifier
-                    .size(42.dp)
-                    .clip(CircleShape)
-                    .background(BrandBlue),
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(color),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.ArrowUpward,
-                    contentDescription = null,
-                    tint = White,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .rotate(rotation),
+                Text(
+                    text = glyph,
+                    color = White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
                 )
             }
-            Spacer(modifier = Modifier.width(10.dp))
+            Spacer(modifier = Modifier.width(9.dp))
             Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "提前变道 · ${hazard.title}",
+                        color = ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    for (badge in badges) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Surface(shape = CircleShape, color = color.copy(alpha = 0.16f)) {
+                            Text(
+                                text = badge,
+                                color = ink,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (navigation.arrived) {
-                        "已到达目的地"
-                    } else {
-                        instruction?.instruction?.ifBlank { "继续前行" } ?: "正在更新路线…"
-                    },
-                    color = Ink,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    lineHeight = 21.sp,
+                    text = "$distanceText · ${hazard.laneHint}",
+                    color = InkSoft,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = when {
-                        navigation.arrived -> "可以点击下方“完成”结束导航"
-                        instruction != null && instruction.distanceToStepMeters > 0 ->
-                            "${Formatters.stepDistance(instruction.distanceToStepMeters)}后" +
-                                if (instruction.road.isNotBlank() &&
-                                    !instruction.instruction.contains(instruction.road)
-                                ) {
-                                    " · ${instruction.road}"
-                                } else {
-                                    ""
-                                }
-                        navigation.isSimulation -> "演示模拟行驶中"
-                        else -> "沿当前路线继续行驶"
-                    },
-                    color = InkMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (navigation.isSimulation) {
-                Spacer(modifier = Modifier.width(6.dp))
-                DemoTag("模拟")
             }
         }
     }
