@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">畅行路线</string>
+    <string name="notification_channel_name">导航定位</string>
+    <string name="notification_channel_description">导航期间持续获取定位并更新路线</string>
+    <string name="notification_title">畅行路线 · 导航中</string>
+    <string name="notification_text">正在根据实时定位更新路线对比</string>
+</resources>

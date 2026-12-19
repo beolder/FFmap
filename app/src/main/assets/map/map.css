@@ -1,0 +1,174 @@
+html, body {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #E7EDF5;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-user-select: none;
+    user-select: none;
+    overscroll-behavior: none;
+}
+
+#map {
+    width: 100%;
+    height: 100%;
+    background: #E7EDF5;
+    font-family: -apple-system, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.leaflet-container {
+    background: #E7EDF5;
+    outline: none;
+}
+
+.leaflet-container a {
+    color: inherit;
+}
+
+/* ---------- Route labels ---------- */
+.route-label-wrap {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+}
+
+.route-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 7px 3px 4px;
+    background: #FFFFFF;
+    border: 1.5px solid var(--c, #1668F2);
+    border-radius: 999px;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.24);
+    transform: translate(-50%, -50%);
+    white-space: nowrap;
+    line-height: 1;
+}
+
+.route-label .badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--c, #1668F2);
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+}
+
+.route-label .time {
+    color: #0F172A;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.1px;
+}
+
+.route-label.selected {
+    background: var(--c, #1668F2);
+    border-color: #FFFFFF;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.32);
+    padding: 4px 9px 4px 4px;
+}
+
+.route-label.selected .badge {
+    background: #FFFFFF;
+    color: var(--c, #1668F2);
+}
+
+.route-label.selected .time {
+    color: #FFFFFF;
+}
+
+/* ---------- Origin / destination ---------- */
+.origin-icon-wrap,
+.dest-icon-wrap {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+}
+
+.origin-marker {
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    background: #0D9488;
+    border: 2.5px solid #FFFFFF;
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 3px 9px rgba(15, 23, 42, 0.28);
+    box-sizing: border-box;
+}
+
+.dest-marker {
+    position: relative;
+    width: 32px;
+    height: 42px;
+}
+
+.dest-bubble {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #E5484D;
+    border: 2.5px solid #FFFFFF;
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.32);
+    box-sizing: border-box;
+}
+
+.dest-tail {
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    transform: translateX(-50%);
+    width: 0;
+    height: 0;
+    border-left: 6px solid transparent;
+    border-right: 6px solid transparent;
+    border-top: 11px solid #E5484D;
+    filter: drop-shadow(0 2px 2px rgba(15, 23, 42, 0.18));
+}
+
+/* ---------- Vehicle ---------- */
+.vehicle-icon-wrap {
+    background: transparent;
+    border: 0;
+    overflow: visible;
+}
+
+.vehicle-marker {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: #1668F2;
+    border: 3px solid #FFFFFF;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 4px 14px rgba(22, 104, 242, 0.45), 0 2px 5px rgba(15, 23, 42, 0.25);
+}
+
+.vehicle-marker svg {
+    display: block;
+    transform-origin: 50% 50%;
+}
+
+/* The map is full-bleed; Leaflet's own controls are not used. */
+.leaflet-control-container {
+    display: none;
+}
