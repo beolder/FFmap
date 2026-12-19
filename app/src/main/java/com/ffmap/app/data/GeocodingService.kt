@@ -11,7 +11,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 data class GeocodeOutcome(
     val results: List<SearchResult>,
@@ -21,27 +21,52 @@ data class GeocodeOutcome(
 class GeocodingService {
     private var lastNominatimCallAt = 0L
     private var lastPhotonCallAt = 0L
+    // Resolving the current city is an optional relevance hint. Do not let a
+    // slow reverse-geocode keep the whole search waiting for the full timeout.
+    private val cityClient = Networking.client.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(7, TimeUnit.SECONDS)
+        .build()
 
-    suspend fun search(query: String, amapKey: String): GeocodeOutcome = withContext(Dispatchers.IO) {
+    suspend fun search(
+        query: String,
+        amapKey: String,
+        near: LatLng? = null,
+    ): GeocodeOutcome = withContext(Dispatchers.IO) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@withContext GeocodeOutcome(emptyList())
 
         val failures = mutableListOf<String>()
         val key = amapKey.trim()
         if (key.isNotEmpty()) {
+            val city = near?.let { runCatching { amapCity(key, it) }.getOrNull() }
+            var amapFailure: String? = null
             try {
-                val amapResults = searchAmap(trimmed, key)
+                val poiResults = searchAmapPoi(trimmed, key, city)
+                if (poiResults.isNotEmpty()) {
+                    return@withContext GeocodeOutcome(poiResults)
+                }
+                amapFailure = "高德未找到匹配地点"
+            } catch (e: Exception) {
+                amapFailure = "高德地点搜索不可用：${Networking.friendlyError(e, "请求失败")}"
+            }
+            try {
+                // Structured addresses work better through geocoding; POI
+                // search remains the primary path for names and landmarks.
+                val amapResults = searchAmap(trimmed, key, city)
                 if (amapResults.isNotEmpty()) {
                     return@withContext GeocodeOutcome(amapResults)
                 }
-                failures += "高德未找到匹配地点"
             } catch (e: Exception) {
-                failures += "高德搜索不可用：${Networking.friendlyError(e, "请求失败")}"
+                val geocodeFailure = "高德地址匹配不可用：${Networking.friendlyError(e, "请求失败")}"
+                amapFailure = listOfNotNull(amapFailure, geocodeFailure).joinToString("；")
             }
+            amapFailure?.let { failures += it }
         }
 
         try {
-            val results = searchNominatim(trimmed)
+            val results = searchNominatim(trimmed, near)
             if (results.isNotEmpty()) {
                 val warning = when {
                     failures.isNotEmpty() -> failures.joinToString("；")
@@ -55,7 +80,7 @@ class GeocodingService {
         }
 
         try {
-            val results = searchPhoton(trimmed)
+            val results = searchPhoton(trimmed, near)
             if (results.isNotEmpty()) {
                 val warning = if (failures.isNotEmpty()) {
                     (failures + "已改用 Photon 搜索").joinToString("；")
@@ -75,14 +100,104 @@ class GeocodingService {
         )
     }
 
-    private suspend fun searchAmap(query: String, key: String): List<SearchResult> {
-        val url = "https://restapi.amap.com/v3/geocode/geo".toHttpUrl().newBuilder()
+    private fun amapCity(key: String, near: LatLng): String? {
+        val gcj = CoordinateTransform.wgs84ToGcj02(near.lat, near.lng)
+        val url = "https://restapi.amap.com/v3/geocode/regeo".toHttpUrl().newBuilder()
             .addQueryParameter("key", key)
-            .addQueryParameter("address", query)
+            .addQueryParameter("location", "${gcj.lng},${gcj.lat}")
+            .addQueryParameter("extensions", "base")
             .addQueryParameter("output", "json")
             .build()
         val request = Request.Builder()
             .url(url)
+            .header("User-Agent", Networking.USER_AGENT)
+            .get()
+            .build()
+        cityClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw RouteServiceException("HTTP ${response.code}")
+            val root = JSONObject(response.body?.string().orEmpty())
+            if (root.optString("status") != "1") {
+                val info = root.optString("info").ifBlank { "未知错误" }
+                throw RouteServiceException(amapSearchError(info, root.optString("infocode")))
+            }
+            val component = root.optJSONObject("regeocode")?.optJSONObject("addressComponent")
+                ?: return null
+            val cityCode = component.optString("citycode").takeIf { it.isNotBlank() && it != "[]" }
+            if (cityCode != null) return cityCode
+            val cityName = component.optString("city").takeIf { it.isNotBlank() && it != "[]" }
+            return cityName ?: component.optString("province").takeIf { it.isNotBlank() && it != "[]" }
+        }
+    }
+
+    private suspend fun searchAmapPoi(
+        query: String,
+        key: String,
+        city: String?,
+    ): List<SearchResult> {
+        val builder = "https://restapi.amap.com/v3/place/text".toHttpUrl().newBuilder()
+            .addQueryParameter("key", key)
+            .addQueryParameter("keywords", query)
+            .addQueryParameter("offset", "10")
+            .addQueryParameter("page", "1")
+            .addQueryParameter("extensions", "base")
+            .addQueryParameter("output", "json")
+        if (!city.isNullOrBlank()) {
+            // Bias results toward the current city without hiding a clearly
+            // out-of-town place the user typed explicitly.
+            builder.addQueryParameter("city", city)
+            builder.addQueryParameter("citylimit", "false")
+        }
+        val request = Request.Builder()
+            .url(builder.build())
+            .header("User-Agent", Networking.USER_AGENT)
+            .get()
+            .build()
+        Networking.client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw RouteServiceException("HTTP ${response.code}")
+            val root = JSONObject(response.body?.string().orEmpty())
+            if (root.optString("status") != "1") {
+                val info = root.optString("info").ifBlank { "未知错误" }
+                throw RouteServiceException(amapSearchError(info, root.optString("infocode")))
+            }
+            val pois = root.optJSONArray("pois") ?: return emptyList()
+            val results = mutableListOf<SearchResult>()
+            for (i in 0 until pois.length()) {
+                val item = pois.optJSONObject(i) ?: continue
+                val location = item.optString("location")
+                val parts = location.split(',')
+                if (parts.size < 2) continue
+                val gcjLng = parts[0].toDoubleOrNull() ?: continue
+                val gcjLat = parts[1].toDoubleOrNull() ?: continue
+                val name = item.optString("name").trim().take(42)
+                if (name.isEmpty()) continue
+                val wgs = CoordinateTransform.gcj02ToWgs84(gcjLat, gcjLng)
+                val address = item.optString("address").takeUnless { it.isBlank() || it == "[]" }
+                val region = listOf(
+                    item.optString("pname"),
+                    item.optString("cityname"),
+                    item.optString("adname"),
+                    address.orEmpty(),
+                ).filter { it.isNotBlank() && it != "[]" }.distinct().joinToString(" · ")
+                results += SearchResult(
+                    name = name,
+                    detail = if (region.isNotBlank()) "$region · 高德地点" else "高德地点匹配",
+                    point = wgs,
+                )
+            }
+            return distinctSearchResults(results)
+        }
+    }
+
+    private suspend fun searchAmap(query: String, key: String, city: String?): List<SearchResult> {
+        val builder = "https://restapi.amap.com/v3/geocode/geo".toHttpUrl().newBuilder()
+            .addQueryParameter("key", key)
+            .addQueryParameter("address", query)
+            .addQueryParameter("output", "json")
+        if (!city.isNullOrBlank()) {
+            builder.addQueryParameter("city", city)
+        }
+        val request = Request.Builder()
+            .url(builder.build())
             .header("User-Agent", Networking.USER_AGENT)
             .get()
             .build()
@@ -120,16 +235,23 @@ class GeocodingService {
         }
     }
 
-    private suspend fun searchNominatim(query: String): List<SearchResult> {
+    private suspend fun searchNominatim(query: String, near: LatLng?): List<SearchResult> {
         throttleNominatim()
-        val url = "https://nominatim.openstreetmap.org/search".toHttpUrl().newBuilder()
+        val builder = "https://nominatim.openstreetmap.org/search".toHttpUrl().newBuilder()
             .addQueryParameter("format", "jsonv2")
             .addQueryParameter("q", query)
             .addQueryParameter("limit", "6")
             .addQueryParameter("accept-language", "zh-CN")
-            .build()
+        if (near != null) {
+            val left = (near.lng - 2.0).coerceAtLeast(-180.0)
+            val right = (near.lng + 2.0).coerceAtMost(180.0)
+            val top = (near.lat + 1.2).coerceAtMost(90.0)
+            val bottom = (near.lat - 1.2).coerceAtLeast(-90.0)
+            builder.addQueryParameter("viewbox", "$left,$top,$right,$bottom")
+            builder.addQueryParameter("bounded", "0")
+        }
         val request = Request.Builder()
-            .url(url)
+            .url(builder.build())
             .header("User-Agent", Networking.USER_AGENT)
             .header("Accept-Language", "zh-CN")
             .get()
@@ -155,14 +277,18 @@ class GeocodingService {
         }
     }
 
-    private suspend fun searchPhoton(query: String): List<SearchResult> {
+    private suspend fun searchPhoton(query: String, near: LatLng?): List<SearchResult> {
         throttlePhoton()
-        val url = "https://photon.komoot.io/api/".toHttpUrl().newBuilder()
+        val builder = "https://photon.komoot.io/api/".toHttpUrl().newBuilder()
             .addQueryParameter("q", query)
             .addQueryParameter("limit", "6")
-            .build()
+        if (near != null) {
+            builder.addQueryParameter("lat", near.lat.toString())
+            builder.addQueryParameter("lon", near.lng.toString())
+            builder.addQueryParameter("zoom", "10")
+        }
         val request = Request.Builder()
-            .url(url)
+            .url(builder.build())
             .header("User-Agent", Networking.USER_AGENT)
             .get()
             .build()

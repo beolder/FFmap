@@ -1,22 +1,20 @@
 package com.ffmap.app.ui
 
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 
 /**
- * Consumes pointer events that no child consumed. Compose overlays sit above
- * the WebView map; without this, empty panel areas can leak drags/taps to the
- * map underneath. Child clickables and scrollables see and consume events
- * before this parent pass.
+ * Keeps touches on a Compose overlay from falling through to the WebView map
+ * underneath. The modifier must be present on the overlay, but must NOT
+ * consume the events: scrollable children need the un-consumed down event to
+ * pass touch slop and start a drag. Consuming here (as an earlier version did)
+ * made the route list, search results and settings impossible to scroll while
+ * buttons still worked.
  */
 internal fun Modifier.blockMapTouches(): Modifier = pointerInput(Unit) {
     awaitPointerEventScope {
         while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Main)
-            event.changes.forEach { change ->
-                if (!change.isConsumed) change.consume()
-            }
+            awaitPointerEvent()
         }
     }
 }

@@ -90,6 +90,8 @@
     var userMoved = false;
     var lastFollow = false;
     var vehicleLatLng = null;
+    var vehicleMarker = null;
+    var vehicleAccuracyCircle = null;
     var lastPrepared = [];
     var lastPayload = null;
     var lastLabelRects = [];
@@ -523,8 +525,8 @@
             var latLng = toDisplayLatLng(hazard.lat, hazard.lng);
             var base = map.latLngToContainerPoint(latLng);
             var isMerge = hazard.type === 'right_merge';
-            var halfWidth = isMerge ? 20 : 16;
-            var halfHeight = isMerge ? 20 : 16;
+            var halfWidth = isMerge ? 17 : 13;
+            var halfHeight = isMerge ? 17 : 13;
             var bestOffset = offsets[0];
             var bestRect = null;
             var bestCost = Infinity;
@@ -659,9 +661,16 @@
     }
 
     function setVehicle(payload, follow) {
-        vehicleLayer.clearLayers();
-        vehicleLatLng = null;
         if (!payload || typeof payload.lat !== 'number' || typeof payload.lng !== 'number' || payload.visible === false) {
+            if (vehicleMarker) {
+                vehicleLayer.removeLayer(vehicleMarker);
+                vehicleMarker = null;
+            }
+            if (vehicleAccuracyCircle) {
+                vehicleLayer.removeLayer(vehicleAccuracyCircle);
+                vehicleAccuracyCircle = null;
+            }
+            vehicleLatLng = null;
             lastFollow = !!follow;
             return;
         }
@@ -670,34 +679,52 @@
 
         var accuracy = Number(payload.accuracy || 0);
         if (accuracy > 0 && accuracy < 220) {
-            L.circle(display, {
-                radius: accuracy,
-                color: '#1668F2',
-                weight: 1,
-                opacity: 0.28,
-                fillColor: '#1668F2',
-                fillOpacity: 0.08,
-                interactive: false
-            }).addTo(vehicleLayer);
+            if (!vehicleAccuracyCircle) {
+                vehicleAccuracyCircle = L.circle(display, {
+                    radius: accuracy,
+                    color: '#1668F2',
+                    weight: 1,
+                    opacity: 0.28,
+                    fillColor: '#1668F2',
+                    fillOpacity: 0.08,
+                    interactive: false
+                }).addTo(vehicleLayer);
+            } else {
+                vehicleAccuracyCircle.setLatLng(display);
+                vehicleAccuracyCircle.setRadius(accuracy);
+            }
+        } else if (vehicleAccuracyCircle) {
+            vehicleLayer.removeLayer(vehicleAccuracyCircle);
+            vehicleAccuracyCircle = null;
         }
 
         var heading = Number(payload.heading || 0);
         if (!isFinite(heading)) heading = 0;
-        var icon = L.divIcon({
-            className: 'vehicle-icon-wrap',
-            html: '<div class="vehicle-marker">' +
-                '<svg width="24" height="24" viewBox="0 0 24 24" style="transform:rotate(' + heading + 'deg)">' +
-                '<path d="M12 2.2L19.3 21l-7.3-4.3L4.7 21 12 2.2z" fill="#FFFFFF"/>' +
-                '</svg></div>',
-            iconSize: [40, 40],
-            iconAnchor: [20, 20]
-        });
-        L.marker(display, {
-            icon: icon,
-            interactive: false,
-            keyboard: false,
-            zIndexOffset: 1200
-        }).addTo(vehicleLayer);
+        if (!vehicleMarker) {
+            var icon = L.divIcon({
+                className: 'vehicle-icon-wrap',
+                html: '<div class="vehicle-marker">' +
+                    '<svg width="24" height="24" viewBox="0 0 24 24" style="transform:rotate(' + heading + 'deg)">' +
+                    '<path d="M12 2.2L19.3 21l-7.3-4.3L4.7 21 12 2.2z" fill="#FFFFFF"/>' +
+                    '</svg></div>',
+                iconSize: [40, 40],
+                iconAnchor: [20, 20]
+            });
+            vehicleMarker = L.marker(display, {
+                icon: icon,
+                interactive: false,
+                keyboard: false,
+                zIndexOffset: 1200
+            }).addTo(vehicleLayer);
+        } else {
+            // Reuse the DOM marker on every GPS fix instead of rebuilding the
+            // whole vehicle layer; rebuilding was needlessly expensive while
+            // the user was panning or scrolling the route list.
+            vehicleMarker.setLatLng(display);
+            var element = vehicleMarker.getElement();
+            var svg = element ? element.querySelector('svg') : null;
+            if (svg) svg.style.transform = 'rotate(' + heading + 'deg)';
+        }
 
         if (!lastFollow && follow) {
             userMoved = false;

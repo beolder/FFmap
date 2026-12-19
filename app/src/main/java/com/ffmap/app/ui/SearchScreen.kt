@@ -422,11 +422,11 @@ fun SearchScreen(
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = if (state.settings.amapKey.isNotBlank()) {
-                                    "当前使用高德地理编码，中文地点匹配更准确。"
-                                } else {
-                                    "当前使用 OpenStreetMap 搜索，中文地址命中率有限；可在设置中填写高德 Web 服务 Key。"
-                                },
+                text = if (state.settings.amapKey.isNotBlank()) {
+                    "当前使用高德地点搜索，优先匹配你所在城市。"
+                } else {
+                    "当前使用 OpenStreetMap 搜索，结果会尽量靠近你所在位置；可在设置中填写高德 Web 服务 Key。"
+                },
                                 color = InkMuted.copy(alpha = 0.8f),
                                 fontSize = 10.sp,
                                 lineHeight = 15.sp,

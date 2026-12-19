@@ -834,7 +834,11 @@ class FFMapViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         searchJob = viewModelScope.launch {
-            val outcome = geocoder.search(trimmed, _state.value.settings.amapKey)
+            val outcome = geocoder.search(
+                query = trimmed,
+                amapKey = _state.value.settings.amapKey,
+                near = _state.value.liveLocation?.point,
+            )
             _state.update {
                 it.copy(
                     isSearching = false,
